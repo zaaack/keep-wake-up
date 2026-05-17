@@ -5,6 +5,7 @@ package mouse
 import (
 	"fmt"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -18,11 +19,19 @@ var (
 	procGetCursorPos     = user32.NewProc("GetCursorPos")
 	procSetCursorPos     = user32.NewProc("SetCursorPos")
 	procGetSystemMetrics = user32.NewProc("GetSystemMetrics")
+	procMouseEvent       = user32.NewProc("mouse_event")
+
+	kernel32                   = syscall.NewLazyDLL("kernel32.dll")
+	procSetThreadExecutionState = kernel32.NewProc("SetThreadExecutionState")
 )
 
 const (
-	smCXScreen = 0
-	smCYScreen = 1
+	smCXScreen      = 0
+	smCYScreen      = 1
+	mouseEventMove  = 0x0001
+	esContinuous    = 0x80000000
+	esDisplayRequired = 0x00000002
+	esSystemRequired  = 0x00000001
 )
 
 func Nudge(offset int) error {
@@ -30,33 +39,11 @@ func Nudge(offset int) error {
 		offset = 1
 	}
 
-	pos, err := currentPosition()
-	if err != nil {
-		return err
-	}
-
-	maxX, maxY, err := screenBounds()
-	if err != nil {
-		return err
-	}
-
-	targetX := clamp(pos.X+int32(offset), 0, maxX-1)
-	targetY := pos.Y
-	if targetX == pos.X {
-		targetX = clamp(pos.X-int32(offset), 0, maxX-1)
-	}
-	if targetX == pos.X && targetY == pos.Y {
-		targetY = clamp(pos.Y+int32(offset), 0, maxY-1)
-	}
-	if targetX == pos.X && targetY == pos.Y {
-		targetY = clamp(pos.Y-int32(offset), 0, maxY-1)
-	}
-
-	if err := setPosition(targetX, targetY); err != nil {
-		return err
-	}
-
-	return setPosition(pos.X, pos.Y)
+	procMouseEvent.Call(mouseEventMove, uintptr(offset), 0, 0, 0)
+	time.Sleep(50 * time.Millisecond)
+	var dx int32 = int32(-offset)
+	procMouseEvent.Call(mouseEventMove, uintptr(dx), 0, 0, 0)
+	return nil
 }
 
 func currentPosition() (point, error) {
@@ -88,6 +75,17 @@ func screenBounds() (int32, int32, error) {
 		}
 	}
 	return int32(x), int32(y), nil
+}
+
+func NudgeRel() {
+	procMouseEvent.Call(mouseEventMove, 1, 0, 0, 0)
+	time.Sleep(50 * time.Millisecond)
+	var dx int32 = -1
+	procMouseEvent.Call(mouseEventMove, uintptr(dx), 0, 0, 0)
+}
+
+func PreventSleep() {
+	procSetThreadExecutionState.Call(uintptr(esContinuous | esDisplayRequired | esSystemRequired))
 }
 
 func clamp(v, min, max int32) int32 {

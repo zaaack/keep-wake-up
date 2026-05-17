@@ -37,6 +37,8 @@ func (s *Service) Run(ctx context.Context) error {
 			}
 		}
 
+		PreventSleep()
+
 		timer := time.NewTimer(time.Duration(settings.IntervalMinutes) * time.Minute)
 		select {
 		case <-ctx.Done():
