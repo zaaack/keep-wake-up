@@ -2,5 +2,5 @@ package app
 
 import _ "embed"
 
-//go:embed icons8-light-50.png
+//go:embed icon_48.png
 var trayIconPNG []byte
