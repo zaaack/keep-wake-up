@@ -3,22 +3,21 @@ package app
 import (
 	"context"
 	"fmt"
+	"image/color"
 	"log"
+	"runtime"
 	"sync"
-	"time"
 
-	_ "github.com/gogpu/gg/gpu"
-	"github.com/gogpu/gogpu"
+	"gioui.org/app"
+	"gioui.org/io/system"
+	"gioui.org/layout"
+	"gioui.org/op"
+	"gioui.org/op/clip"
+	"gioui.org/op/paint"
+	"gioui.org/unit"
+	"gioui.org/widget"
+	"gioui.org/widget/material"
 	"github.com/gogpu/systray"
-	uiapp "github.com/gogpu/ui/app"
-	"github.com/gogpu/ui/core/button"
-	"github.com/gogpu/ui/core/checkbox"
-	"github.com/gogpu/ui/core/dialog"
-	"github.com/gogpu/ui/core/scrollview"
-	"github.com/gogpu/ui/desktop"
-	"github.com/gogpu/ui/primitives"
-	"github.com/gogpu/ui/theme/fluent"
-	"github.com/gogpu/ui/widget"
 
 	"keep-wake-up/internal/config"
 	"keep-wake-up/internal/mouse"
@@ -27,17 +26,30 @@ import (
 const windowTitle = "Keep Wake Up"
 
 type Controller struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	state    *State
-	service  *mouse.Service
-	theme    *fluent.Theme
-	gogpuApp *gogpu.App
-	uiApp    *uiapp.App
-	tray     *systray.SystemTray
+	ctx     context.Context
+	cancel  context.CancelFunc
+	state   *State
+	service *mouse.Service
+	theme   *material.Theme
+	window  *app.Window
+	tray    *systray.SystemTray
 
-	cfgMu    sync.Mutex
 	quitOnce sync.Once
+
+	// UI state
+	enabledCheck   widget.Bool
+	intervalMinus  widget.Clickable
+	intervalPlus   widget.Clickable
+	intervalReset  widget.Clickable
+	pixelMinus     widget.Clickable
+	pixelPlus      widget.Clickable
+	pixelReset     widget.Clickable
+	minimizeBtn    widget.Clickable
+	quitBtn        widget.Clickable
+	quitConfirmBtn widget.Clickable
+	quitCancelBtn  widget.Clickable
+	showQuitDialog bool
+	scrollList     widget.List
 }
 
 func Run() error {
@@ -65,46 +77,58 @@ func Run() error {
 		cancel:  cancel,
 		state:   NewState(cfg, service),
 		service: service,
-		theme:   fluent.NewTheme(fluent.WithAccentColor(widget.Hex(0x0E7490))),
+		theme:   material.NewTheme(),
 	}
 
-	return controller.run()
-}
-
-func (c *Controller) run() error {
-	c.gogpuApp = gogpu.NewApp(gogpu.DefaultConfig().
-		WithTitle(windowTitle).
-		WithSize(1000, 800).
-		WithContinuousRender(true).
-		WithRenderMode(gogpu.RenderModeCPU))
-
-	c.uiApp = uiapp.New(
-		uiapp.WithWindowProvider(c.gogpuApp),
-		uiapp.WithPlatformProvider(c.gogpuApp),
-		uiapp.WithEventSource(c.gogpuApp.EventSource()),
-		uiapp.WithTheme(c.theme.AsTheme()),
-	)
-	c.uiApp.SetRoot(c.buildRoot())
-
-	c.setupTray()
-	c.gogpuApp.OnClose(func() {
-		c.hideWindow()
-	})
-
+	// Run gio in a separate OS thread
 	go func() {
-		time.Sleep(100 * time.Millisecond)
-		c.hideWindow()
+		runtime.LockOSThread()
+		controller.run()
 	}()
 
-	return desktop.Run(c.gogpuApp, c.uiApp)
+	// Setup and run systray on main thread (blocking)
+	controller.setupTray()
+
+	return nil
+}
+
+func (c *Controller) run() {
+	c.window = new(app.Window)
+	c.window.Option(
+		app.Title(windowTitle),
+		app.Size(unit.Dp(600), unit.Dp(800)),
+	)
+	c.scrollList.Axis = layout.Vertical
+
+	var ops op.Ops
+	for {
+		e := c.window.Event()
+		switch e := e.(type) {
+		case app.DestroyEvent:
+			c.quit()
+			return
+		case app.FrameEvent:
+			ops.Reset()
+			gtx := app.NewContext(&ops, e)
+			c.layoutUI(gtx)
+			e.Frame(gtx.Ops)
+		}
+	}
 }
 
 func (c *Controller) setupTray() {
 	c.buildTray()
 	c.state.SetOnChange(func(cfg config.Config) {
-		c.buildTray()
-		c.invalidateUI()
+		if c.tray != nil {
+			c.tray.SetTooltip(c.trayTooltip(cfg))
+		}
+		c.window.Invalidate()
 	})
+
+	// Run systray event loop on main thread (blocking)
+	if err := c.tray.Run(); err != nil {
+		log.Printf("Systray run error: %v", err)
+	}
 }
 
 func (c *Controller) buildTray() {
@@ -131,7 +155,7 @@ func (c *Controller) buildTray() {
 			tray.ShowNotification(windowTitle, "Update failed: "+err.Error())
 			return
 		}
-		c.invalidateUI()
+		c.buildTray()
 	})
 
 	menu.Add("Minimize Window", func() {
@@ -161,154 +185,274 @@ func (c *Controller) trayTooltip(cfg config.Config) string {
 	return fmt.Sprintf("%s | Every %d min | Offset %d px", status, cfg.IntervalMinutes, cfg.PixelOffset)
 }
 
-func (c *Controller) buildRoot() widget.Widget {
-	colors := c.theme.Colors
+func (c *Controller) layoutUI(gtx layout.Context) layout.Dimensions {
+	// Handle button clicks
+	if c.minimizeBtn.Clicked(gtx) {
+		c.hideWindow()
+	}
+	if c.quitBtn.Clicked(gtx) {
+		c.showQuitDialog = true
+	}
+	if c.quitConfirmBtn.Clicked(gtx) {
+		c.quit()
+	}
+	if c.quitCancelBtn.Clicked(gtx) {
+		c.showQuitDialog = false
+	}
+	if c.intervalMinus.Clicked(gtx) {
+		c.updateConfig(func(cfg *config.Config) {
+			cfg.IntervalMinutes -= 1
+		})
+	}
+	if c.intervalPlus.Clicked(gtx) {
+		c.updateConfig(func(cfg *config.Config) {
+			cfg.IntervalMinutes += 1
+		})
+	}
+	if c.intervalReset.Clicked(gtx) {
+		c.updateConfig(func(cfg *config.Config) {
+			cfg.IntervalMinutes = config.Default().IntervalMinutes
+		})
+	}
+	if c.pixelMinus.Clicked(gtx) {
+		c.updateConfig(func(cfg *config.Config) {
+			cfg.PixelOffset -= 1
+		})
+	}
+	if c.pixelPlus.Clicked(gtx) {
+		c.updateConfig(func(cfg *config.Config) {
+			cfg.PixelOffset += 1
+		})
+	}
+	if c.pixelReset.Clicked(gtx) {
+		c.updateConfig(func(cfg *config.Config) {
+			cfg.PixelOffset = config.Default().PixelOffset
+		})
+	}
 
-	content := primitives.Box(
-		primitives.Box(
-			primitives.Text("Keep Wake Up").FontSize(28).Bold().Color(colors.OnSurface),
-			primitives.Text("Anti-sleep tool with system tray. Moves mouse slightly at set intervals and returns to original position.").
-				FontSize(13).
-				Color(colors.OnSurfaceSecond),
-		).Gap(6),
-		c.buildStatusCard(),
-		c.buildStepperCard(
-			"Time Interval",
-			"How many minutes between each nudge",
-			func() string {
-				return fmt.Sprintf("%d min", c.state.Snapshot().IntervalMinutes)
-			},
-			func(delta int) {
-				c.updateConfig(func(cfg *config.Config) {
-					cfg.IntervalMinutes += delta
-				})
-			},
-			func() {
-				c.updateConfig(func(cfg *config.Config) {
-					cfg.IntervalMinutes = config.Default().IntervalMinutes
-				})
-			},
-		),
-		c.buildStepperCard(
-			"Pixel Offset",
-			"Mouse offsets then returns to original position",
-			func() string {
-				return fmt.Sprintf("%d px", c.state.Snapshot().PixelOffset)
-			},
-			func(delta int) {
-				c.updateConfig(func(cfg *config.Config) {
-					cfg.PixelOffset += delta
-				})
-			},
-			func() {
-				c.updateConfig(func(cfg *config.Config) {
-					cfg.PixelOffset = config.Default().PixelOffset
-				})
-			},
-		),
-		primitives.HBox(
-			button.New(
-				button.Text("Minimize to Tray"),
-				button.OnClick(func() { c.hideWindow() }),
-				button.Background(colors.FillSecond),
-			),
-			button.New(
-				button.Text("Quit"),
-				button.OnClick(c.confirmQuit),
-				button.Background(colors.Error),
-			),
-		).Gap(10),
-	).
-		Padding(20).
-		Gap(14).
-		Background(colors.Surface)
+	// Handle checkbox changes
+	if c.enabledCheck.Update(gtx) {
+		c.updateConfig(func(cfg *config.Config) {
+			cfg.Enabled = c.enabledCheck.Value
+			c.buildTray()
+		})
+	}
 
-	return scrollview.New(content,
-		scrollview.DirectionOpt(scrollview.Vertical),
-		scrollview.ScrollbarOpt(scrollview.ScrollbarAuto),
+	cfg := c.state.Snapshot()
+
+	// Main layout
+	mainLayout := layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(6), Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						title := material.H5(c.theme, "Keep Wake Up")
+						title.Color = color.NRGBA{R: 0, G: 0, B: 0, A: 255}
+						return title.Layout(gtx)
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						subtitle := material.Body2(c.theme, "Anti-sleep tool with system tray. Moves mouse slightly at set intervals and returns to original position.")
+						subtitle.Color = color.NRGBA{R: 100, G: 100, B: 100, A: 255}
+						return subtitle.Layout(gtx)
+					}),
+				)
+			})
+		}),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return c.layoutStatusCard(gtx)
+		}),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return c.layoutStepperCard(gtx, "Time Interval", "How many minutes between each nudge",
+				fmt.Sprintf("%d min", cfg.IntervalMinutes),
+				&c.intervalMinus, &c.intervalPlus, &c.intervalReset)
+		}),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return c.layoutStepperCard(gtx, "Pixel Offset", "Mouse offsets then returns to original position",
+				fmt.Sprintf("%d px", cfg.PixelOffset),
+				&c.pixelMinus, &c.pixelPlus, &c.pixelReset)
+		}),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Top: unit.Dp(8), Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceEnd}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						btn := material.Button(c.theme, &c.minimizeBtn, "Minimize to Tray")
+						btn.Background = color.NRGBA{R: 200, G: 200, B: 200, A: 255}
+						return btn.Layout(gtx)
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							btn := material.Button(c.theme, &c.quitBtn, "Quit")
+							btn.Background = color.NRGBA{R: 220, G: 53, B: 69, A: 255}
+							return btn.Layout(gtx)
+						})
+					}),
+				)
+			})
+		}),
 	)
-}
 
-func (c *Controller) buildStatusCard() widget.Widget {
-	colors := c.theme.Colors
-	return primitives.Box(
-		primitives.Box(
-			primitives.Text("Current Status").FontSize(14).Color(colors.OnSurfaceSecond),
-			primitives.TextFn(func() string {
-				if c.state.Snapshot().Enabled {
-					return "Running"
-				}
-				return "Paused"
-			}).FontSize(24).Bold().Color(colors.OnSurface),
-		).Gap(4),
-		checkbox.New(
-			checkbox.LabelFn(func() string {
-				if c.state.Snapshot().Enabled {
-					return "Enable Auto Nudge"
-				}
-				return "Pause Auto Nudge"
+	// Show quit dialog if needed
+	if c.showQuitDialog {
+		return layout.Stack{}.Layout(gtx,
+			layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+				return mainLayout
 			}),
-			checkbox.CheckedFn(func() bool {
-				return c.state.Snapshot().Enabled
-			}),
-			checkbox.OnToggle(func(checked bool) {
-				c.updateConfig(func(cfg *config.Config) {
-					cfg.Enabled = checked
+			layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+				// Semi-transparent overlay
+				overlayColor := color.NRGBA{R: 0, G: 0, B: 0, A: 128}
+				defer clip.Rect{Max: gtx.Constraints.Max}.Push(gtx.Ops).Pop()
+				paint.ColorOp{Color: overlayColor}.Add(gtx.Ops)
+				paint.PaintOp{}.Add(gtx.Ops)
+				// Dialog box
+				return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return layout.UniformInset(unit.Dp(16)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return widget.Border{
+							Color: color.NRGBA{R: 255, G: 255, B: 255, A: 255},
+							Width: unit.Dp(2),
+						}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.UniformInset(unit.Dp(16)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										title := material.H6(c.theme, "Quit")
+										title.Color = color.NRGBA{R: 0, G: 0, B: 0, A: 255}
+										return title.Layout(gtx)
+									}),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return layout.Inset{Top: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											label := material.Body1(c.theme, "Are you sure you want to exit?")
+											label.Color = color.NRGBA{R: 0, G: 0, B: 0, A: 255}
+											return label.Layout(gtx)
+										})
+									}),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return layout.Inset{Top: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											return layout.Flex{Axis: layout.Horizontal, Spacing: layout.SpaceEnd}.Layout(gtx,
+												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+													btn := material.Button(c.theme, &c.quitCancelBtn, "Cancel")
+													btn.Background = color.NRGBA{R: 200, G: 200, B: 200, A: 255}
+													return btn.Layout(gtx)
+												}),
+												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+													return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+														btn := material.Button(c.theme, &c.quitConfirmBtn, "Quit")
+														btn.Background = color.NRGBA{R: 220, G: 53, B: 69, A: 255}
+														return btn.Layout(gtx)
+													})
+												}),
+											)
+										})
+									}),
+								)
+							})
+						})
+					})
 				})
 			}),
-		),
-	).
-		Gap(12).
-		Padding(16).
-		Background(colors.SurfaceSecondary).
-		Rounded(12).
-		BorderStyle(1, colors.StrokeDefault)
+		)
+	}
+
+	return mainLayout
 }
 
-func (c *Controller) buildStepperCard(
-	title string,
-	description string,
-	valueFn func() string,
-	change func(delta int),
-	reset func(),
-) widget.Widget {
-	colors := c.theme.Colors
+func (c *Controller) layoutStatusCard(gtx layout.Context) layout.Dimensions {
+	cfg := c.state.Snapshot()
+	return layout.Inset{Top: unit.Dp(6), Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return widget.Border{
+			Color: color.NRGBA{R: 200, G: 200, B: 200, A: 255},
+			Width: unit.Dp(1),
+		}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.UniformInset(unit.Dp(12)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								label := material.Body2(c.theme, "Current Status")
+								label.Color = color.NRGBA{R: 100, G: 100, B: 100, A: 255}
+								return label.Layout(gtx)
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								status := "Paused"
+								if cfg.Enabled {
+									status = "Running"
+								}
+								label := material.H6(c.theme, status)
+								label.Color = color.NRGBA{R: 0, G: 0, B: 0, A: 255}
+								return label.Layout(gtx)
+							}),
+						)
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Top: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							checkLabel := "Pause Auto Nudge"
+							if cfg.Enabled {
+								checkLabel = "Enable Auto Nudge"
+							}
+							return material.CheckBox(c.theme, &c.enabledCheck, checkLabel).Layout(gtx)
+						})
+					}),
+				)
+			})
+		})
+	})
+}
 
-	return primitives.Box(
-		primitives.Text(title).FontSize(18).Bold().Color(colors.OnSurface),
-		primitives.Text(description).FontSize(13).Color(colors.OnSurfaceSecond),
-		primitives.HBox(
-			button.New(
-				button.Text("−"),
-				button.OnClick(func() { change(-1) }),
-				button.Background(colors.FillSecond),
-			),
-			primitives.Box(
-				primitives.TextFn(valueFn).FontSize(18).Bold().Color(colors.OnSurface),
-			).PaddingTop(8),
-			button.New(
-				button.Text("+"),
-				button.OnClick(func() { change(1) }),
-				button.Background(colors.Accent),
-			),
-			button.New(
-				button.Text("Reset Default"),
-				button.OnClick(reset),
-				button.Background(colors.AccentLight),
-			),
-		).Gap(10),
-	).
-		Gap(10).
-		Padding(16).
-		Background(colors.SurfaceSecondary).
-		Rounded(12).
-		BorderStyle(1, colors.StrokeDefault)
+func (c *Controller) layoutStepperCard(gtx layout.Context, title, description, value string, minus, plus, reset *widget.Clickable) layout.Dimensions {
+	return layout.Inset{Top: unit.Dp(6), Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return widget.Border{
+			Color: color.NRGBA{R: 200, G: 200, B: 200, A: 255},
+			Width: unit.Dp(1),
+		}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.UniformInset(unit.Dp(12)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						label := material.H6(c.theme, title)
+						label.Color = color.NRGBA{R: 0, G: 0, B: 0, A: 255}
+						return label.Layout(gtx)
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Top: unit.Dp(2)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							label := material.Body2(c.theme, description)
+							label.Color = color.NRGBA{R: 100, G: 100, B: 100, A: 255}
+							return label.Layout(gtx)
+						})
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Top: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									btn := material.Button(c.theme, minus, "-")
+									btn.Background = color.NRGBA{R: 200, G: 200, B: 200, A: 255}
+									return btn.Layout(gtx)
+								}),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return layout.Inset{Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										label := material.H6(c.theme, value)
+										label.Color = color.NRGBA{R: 0, G: 0, B: 0, A: 255}
+										return label.Layout(gtx)
+									})
+								}),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									btn := material.Button(c.theme, plus, "+")
+									btn.Background = color.NRGBA{R: 200, G: 200, B: 200, A: 255}
+									return btn.Layout(gtx)
+								}),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										btn := material.Button(c.theme, reset, "Reset")
+										btn.Background = color.NRGBA{R: 100, G: 149, B: 237, A: 255}
+										return btn.Layout(gtx)
+									})
+								}),
+							)
+						})
+					}),
+				)
+			})
+		})
+	})
 }
 
 func (c *Controller) updateConfig(mutator func(*config.Config)) {
-	c.cfgMu.Lock()
-	defer c.cfgMu.Unlock()
-
 	cfg := c.state.Snapshot()
 	mutator(&cfg)
 	cfg = cfg.Normalize()
@@ -321,19 +465,12 @@ func (c *Controller) updateConfig(mutator func(*config.Config)) {
 	}
 }
 
-func (c *Controller) invalidateUI() {
-	if c.uiApp == nil {
-		return
-	}
-	c.uiApp.Window().Context().Invalidate()
-}
-
 func (c *Controller) showWindow() {
 	showWindow(windowTitle)
 }
 
 func (c *Controller) hideWindow() {
-	hideWindow(windowTitle)
+	go hideWindow(windowTitle)
 }
 
 func (c *Controller) toggleWindow() {
@@ -345,15 +482,10 @@ func (c *Controller) toggleWindow() {
 }
 
 func (c *Controller) confirmQuit() {
-	d := dialog.Confirm(
-		"Quit",
-		"Are you sure you want to exit?",
-		nil,
-		func() {
-			c.quit()
-		},
-	)
-	d.Show(c.uiApp.Window().Context())
+	c.showQuitDialog = true
+	if c.window != nil {
+		c.window.Invalidate()
+	}
 }
 
 func (c *Controller) quit() {
@@ -362,8 +494,8 @@ func (c *Controller) quit() {
 		if c.tray != nil {
 			c.tray.Remove()
 		}
-		if c.gogpuApp != nil {
-			c.gogpuApp.Close()
+		if c.window != nil {
+			c.window.Perform(system.ActionClose)
 		}
 	})
 }
