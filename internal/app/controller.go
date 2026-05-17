@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"image/color"
 	"log"
+	"os"
 	"runtime"
 	"sync"
+	"time"
 
 	"gioui.org/app"
 	"gioui.org/io/system"
@@ -79,6 +81,7 @@ func Run() error {
 		service: service,
 		theme:   material.NewTheme(),
 	}
+	controller.enabledCheck.Value = cfg.Enabled
 
 	// Run gio in a separate OS thread
 	go func() {
@@ -99,6 +102,12 @@ func (c *Controller) run() {
 		app.Size(unit.Dp(600), unit.Dp(800)),
 	)
 	c.scrollList.Axis = layout.Vertical
+
+	// Hide window on startup after it's created
+	go func() {
+		time.Sleep(1000 * time.Millisecond)
+		hideWindow(windowTitle)
+	}()
 
 	var ops op.Ops
 	for {
@@ -121,41 +130,48 @@ func (c *Controller) setupTray() {
 	c.state.SetOnChange(func(cfg config.Config) {
 		if c.tray != nil {
 			c.tray.SetTooltip(c.trayTooltip(cfg))
+			c.updateTrayMenu(cfg)
 		}
 		c.window.Invalidate()
 	})
 
-	// Run systray event loop on main thread (blocking)
 	if err := c.tray.Run(); err != nil {
 		log.Printf("Systray run error: %v", err)
 	}
 }
 
 func (c *Controller) buildTray() {
-	if c.tray != nil {
-		c.tray.Remove()
-	}
-
 	tray := systray.New()
+	cfg := c.state.Snapshot()
+
+	tray.SetIcon(trayIconPNG).
+		SetTooltip(c.trayTooltip(cfg)).
+		SetMenu(c.buildTrayMenu(cfg, tray)).
+		Show()
+	tray.OnClick(func() {
+		c.toggleWindow()
+	})
+
+	c.tray = tray
+}
+
+func (c *Controller) buildTrayMenu(cfg config.Config, tray *systray.SystemTray) *systray.Menu {
 	menu := systray.NewMenu()
 
 	menu.Add("Move Mouse Now", func() {
-		cfg := c.state.Snapshot()
-		if err := mouse.Nudge(cfg.PixelOffset); err != nil {
+		s := c.state.Snapshot()
+		if err := mouse.Nudge(s.PixelOffset); err != nil {
 			tray.ShowNotification(windowTitle, "Failed to move mouse: "+err.Error())
 		}
 	})
 
-	cfg := c.state.Snapshot()
 	menu.AddCheckbox("Enabled", cfg.Enabled, func() {
 		current := c.state.Snapshot()
 		next := current
 		next.Enabled = !current.Enabled
 		if err := c.state.Apply(next); err != nil {
 			tray.ShowNotification(windowTitle, "Update failed: "+err.Error())
-			return
 		}
-		c.buildTray()
 	})
 
 	menu.Add("Minimize Window", func() {
@@ -166,15 +182,13 @@ func (c *Controller) buildTray() {
 		c.quit()
 	})
 
-	tray.SetIcon(trayIconPNG).
-		SetTooltip(c.trayTooltip(cfg)).
-		SetMenu(menu).
-		Show()
-	tray.OnClick(func() {
-		c.toggleWindow()
-	})
+	return menu
+}
 
-	c.tray = tray
+func (c *Controller) updateTrayMenu(cfg config.Config) {
+	if c.tray != nil {
+		c.tray.SetMenu(c.buildTrayMenu(cfg, c.tray))
+	}
 }
 
 func (c *Controller) trayTooltip(cfg config.Config) string {
@@ -188,7 +202,7 @@ func (c *Controller) trayTooltip(cfg config.Config) string {
 func (c *Controller) layoutUI(gtx layout.Context) layout.Dimensions {
 	// Handle button clicks
 	if c.minimizeBtn.Clicked(gtx) {
-		c.hideWindow()
+		go c.hideWindow()
 	}
 	if c.quitBtn.Clicked(gtx) {
 		c.showQuitDialog = true
@@ -234,8 +248,10 @@ func (c *Controller) layoutUI(gtx layout.Context) layout.Dimensions {
 	if c.enabledCheck.Update(gtx) {
 		c.updateConfig(func(cfg *config.Config) {
 			cfg.Enabled = c.enabledCheck.Value
-			c.buildTray()
 		})
+		if c.enabledCheck.Value {
+			c.hideWindow()
+		}
 	}
 
 	cfg := c.state.Snapshot()
@@ -355,42 +371,13 @@ func (c *Controller) layoutUI(gtx layout.Context) layout.Dimensions {
 }
 
 func (c *Controller) layoutStatusCard(gtx layout.Context) layout.Dimensions {
-	cfg := c.state.Snapshot()
 	return layout.Inset{Top: unit.Dp(6), Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return widget.Border{
 			Color: color.NRGBA{R: 200, G: 200, B: 200, A: 255},
 			Width: unit.Dp(1),
 		}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 			return layout.UniformInset(unit.Dp(12)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								label := material.Body2(c.theme, "Current Status")
-								label.Color = color.NRGBA{R: 100, G: 100, B: 100, A: 255}
-								return label.Layout(gtx)
-							}),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								status := "Paused"
-								if cfg.Enabled {
-									status = "Running"
-								}
-								label := material.H6(c.theme, status)
-								label.Color = color.NRGBA{R: 0, G: 0, B: 0, A: 255}
-								return label.Layout(gtx)
-							}),
-						)
-					}),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Inset{Top: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							checkLabel := "Pause Auto Nudge"
-							if cfg.Enabled {
-								checkLabel = "Enable Auto Nudge"
-							}
-							return material.CheckBox(c.theme, &c.enabledCheck, checkLabel).Layout(gtx)
-						})
-					}),
-				)
+				return material.CheckBox(c.theme, &c.enabledCheck, "Enable").Layout(gtx)
 			})
 		})
 	})
@@ -474,11 +461,13 @@ func (c *Controller) hideWindow() {
 }
 
 func (c *Controller) toggleWindow() {
-	if isWindowVisible(windowTitle) {
-		hideWindow(windowTitle)
-	} else {
-		showWindow(windowTitle)
-	}
+	go func() {
+		if isWindowVisible(windowTitle) {
+			hideWindow(windowTitle)
+		} else {
+			showWindow(windowTitle)
+		}
+	}()
 }
 
 func (c *Controller) confirmQuit() {
@@ -497,5 +486,6 @@ func (c *Controller) quit() {
 		if c.window != nil {
 			c.window.Perform(system.ActionClose)
 		}
+		os.Exit(0)
 	})
 }
